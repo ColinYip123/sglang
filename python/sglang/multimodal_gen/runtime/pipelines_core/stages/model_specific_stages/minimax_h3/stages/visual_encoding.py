@@ -22,6 +22,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
     MINIMAX_H3_FL2VA_KEYFRAME_SIGNATURES,
+    MINIMAX_H3_TASK_REF2VA,
 )
 from sglang.multimodal_gen.runtime.server_args import (
     ServerArgs,
@@ -100,11 +101,26 @@ class MiniMaxH3VisualEncodingStage(ConditionEncodingStage):
             output_keys = self._visual_output_keys(plan, routed)
             replica_world, replica_rank = minimax_h3_replica_ctx()
             parallel_encode = replica_world > 1 and bool(self.video_vae.parallel_tiling)
+            needs_encoding = any(key not in batch.extra for key in output_keys)
+            # Both DiTs disable static prefetch. Once the request is resolved,
+            # each rank can load its selected shard while the VAE encodes images.
+            manager = self._component_residency_manager
+            if (
+                needs_encoding
+                and manager is not None
+                and manager.get_module("transformer_2") is not None
+                and MINIMAX_H3_REFERENCE_VIDEO_ROWS_EXTRA_KEY not in output_keys
+                and not plan.encoders.get("audio")
+            ):
+                manager.prefetch_offloaded_component(
+                    "transformer_2"
+                    if plan.task == MINIMAX_H3_TASK_REF2VA
+                    else "transformer"
+                )
+
             owner_exception = None
             owner_error = None
-            if (parallel_encode or replica_rank == 0) and any(
-                key not in batch.extra for key in output_keys
-            ):
+            if (parallel_encode or replica_rank == 0) and needs_encoding:
                 try:
                     with self.use_declared_component(
                         component_name="video_vae",
